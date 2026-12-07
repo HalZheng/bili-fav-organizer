@@ -23,9 +23,7 @@ from crawler import BiliCrawler
 from models import BiliVideo
 
 
-# 详情API间隔秒数（避免412）
-DETAIL_DELAY = 0.5
-TAGS_DELAY = 0.5
+# 详情请求由 crawler.read_limiter 统一限速（GET 2/s），无需额外 sleep
 
 
 def build_record(video: BiliVideo, detail: dict) -> dict:
@@ -99,10 +97,10 @@ async def main():
         print("[完成] 所有稍后再看视频已爬取，无需补充")
         return
 
-    print(f"  预计耗时: {len(need_crawl) * (DETAIL_DELAY + TAGS_DELAY) / 60:.1f} 分钟")
+    print(f"  预计耗时: {len(need_crawl) * 2 / 2 / 60:.1f} 分钟（每条 2 次 GET，按 2/s 估算）")
 
     # Step 2: 逐个补充详情 + tags
-    print(f"\n=== Step 2: 补充详情 + tags (间隔 {DETAIL_DELAY}s/条) ===")
+    print(f"\n=== Step 2: 补充详情 + tags ===")
     new_records = []
     enriched = 0
     failed = 0
@@ -141,7 +139,6 @@ async def main():
                   f"速率 {rate:.1f}条/s 预计剩余 {eta/60:.1f} 分钟")
 
         # 详情 API 已包含 tags 获取，无需单独调用
-        await asyncio.sleep(DETAIL_DELAY)
 
     # Step 3: 追加到 CSV
     print(f"\n=== Step 3: 追加到 {csv_path} ===")

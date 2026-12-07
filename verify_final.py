@@ -33,7 +33,9 @@ async def main():
     plan = load_plan()
     print(f"[计划] {len(plan)} 条有效视频")
 
-    family, folder_to_bucket = await build_folder_families(crawler)
+    family, folder_to_bucket = await build_folder_families(
+        crawler, {info["bucket"] for info in plan.values()}
+    )
     print(f"[桶族] {sum(len(v) for v in family.values())} 个收藏夹覆盖 {len(family)} 个桶")
 
     membership = {}
@@ -93,7 +95,7 @@ async def main():
     print("=" * 72)
     print(f"  {'桶':<10} {'线上':>6} {'计划':>6} {'差异':>6}")
     total_online = 0
-    for name in BUCKET_NAMES:
+    for name in family:
         online = sum(len([a for a, ms in membership.items() if mid in ms]) for mid in family[name])
         planned = sum(1 for i in plan.values() if i["bucket"] == name)
         total_online += online
@@ -138,7 +140,7 @@ async def main():
         "unplanned_leftovers": unplanned,
         "folder_online_counts": {
             name: sum(1 for a, ms in membership.items() if any(mid in ms for mid in family[name]))
-            for name in BUCKET_NAMES
+            for name in family
         },
         "elapsed_sec": round(time.time() - t0, 1),
     }

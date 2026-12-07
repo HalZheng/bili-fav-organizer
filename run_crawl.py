@@ -22,17 +22,37 @@ sys.path.insert(0, os.path.dirname(__file__))
 from pathlib import Path
 from config import BiliConfig
 from crawler import BiliCrawler
-from models import BiliVideo
+from models import BiliVideo, BiliUP
 
 
 # 已经爬完的收藏夹ID（如果中途失败，把已完成的加到这里跳过）
 SKIP_FOLDER_IDS = set()
 
-# 视频详情API间隔秒数（避免412）
-DETAIL_DELAY = 0.5
+# 详情请求由 crawler.read_limiter 统一限速（GET 2/s），无需额外 sleep
 
 # 每 N 条保存一次CSV（断点续爬保护）
 SAVE_INTERVAL = 50
+
+
+def video_from_record(rec: dict, folder_id: int, folder_title: str) -> BiliVideo:
+    """把已有的 CSV 记录还原成 BiliVideo（复用/保底恢复共用）"""
+    def as_int(key, default=0):
+        val = rec.get(key, default)
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return default
+
+    return BiliVideo(
+        id=as_int("avid"),
+        bvid=str(rec.get("bvid", "") or ""),
+        title=str(rec.get("title", "") or ""),
+        fav_time=as_int("fav_time"),
+        attr=as_int("attr"),
+        upper=BiliUP(mid=as_int("up_mid"), name=str(rec.get("up_name", "") or "")),
+        source_folder_id=folder_id,
+        source_folder_title=folder_title,
+    )
 
 
 def load_existing_records(csv_path: str) -> dict:
@@ -101,6 +121,14 @@ async def main():
     csv_path = Path(config.OUTPUT_DIR) / "videos.csv"
 
     try:
+        # 提前加载已有 CSV：既用于详情断点续爬，也用于"收藏夹没变就跳过重列"
+        existing_records = load_existing_records(str(csv_path))
+        existing_by_folder: dict[int, list[dict]] = {}
+        for rec in existing_records.values():
+            fid = str(rec.get("source_folder_id", "") or "")
+            if fid.isdigit() and int(fid) > 0:
+                existing_by_folder.setdefault(int(fid), []).append(rec)
+
         # === Step 1: 获取tmp收藏夹列表 ===
         print("\n=== Step 1: 获取tmp收藏夹列表 ===")
         tmp_folders = await crawler.get_tmp_folders()
@@ -116,21 +144,93 @@ async def main():
         # === Step 2: 逐个爬取收藏夹视频列表 ===
         print(f"\n=== Step 2: 爬取收藏夹视频列表 ===")
         all_videos = []
+        reused_folders = 0
+        crawl_failed = False
+        ids_by_folder: dict[int, list] = {}
         for i, folder in enumerate(tmp_folders):
             if folder.id in SKIP_FOLDER_IDS:
                 print(f"\n--- 跳过: {folder.title} ---")
                 continue
 
+            # 先用 ids 接口（单次请求）对比：id 集合与 CSV 完全一致就不逐页重列
+            ids = await crawler.get_folder_video_ids(folder.id, use_cache=False)
+            ids_by_folder[folder.id] = ids
+            if folder.id in existing_by_folder:
+                csv_recs = existing_by_folder[folder.id]
+                if ids is not None:
+                    live_ids = {it["id"] for it in ids if "id" in it}
+                    csv_ids = {
+                        int(r["avid"]) for r in csv_recs
+                        if str(r.get("avid", "")).strip().isdigit()
+                    }
+                    # 只认 id 集合相等。不能用 len(ids)==media_count 判断——
+                    # media_count 含列表接口不返回的失效视频，那个条件会让复用几乎永不生效。
+                    if live_ids and live_ids == csv_ids:
+                        print(f"\n--- [{i+1}/{len(tmp_folders)}] 未变化: {folder.title} "
+                              f"({len(csv_recs)} 条)，复用 CSV ---")
+                        for r in csv_recs:
+                            all_videos.append(video_from_record(r, folder.id, folder.title))
+                        reused_folders += 1
+                        continue
+
             print(f"\n--- [{i+1}/{len(tmp_folders)}] 爬取: {folder.title} ({folder.media_count}条) ---")
             try:
                 videos = await crawler.get_folder_videos(folder.id)
-                folder.videos = videos
-                all_videos.extend(videos)
-                print(f"  ✓ 完成: {len(videos)} 条")
             except Exception as e:
                 print(f"  ✗ 失败: {e}")
-                print(f"  已爬取 {len(all_videos)} 条列表数据")
+                crawl_failed = True
                 break
+
+            # 条数校验：B站 media_count 与实得差异超过 2%（且>2条）视为残缺，重试整夹一次
+            expected = folder.media_count or 0
+            tolerance = max(2, int(expected * 0.02))
+            if expected and len(videos) < expected - tolerance:
+                print(f"  ⚠ 条数异常: 期望 {expected}，实得 {len(videos)}，重试整夹...")
+                try:
+                    videos = await crawler.get_folder_videos(folder.id)
+                except Exception as e:
+                    print(f"  ✗ 重试失败: {e}")
+                    crawl_failed = True
+                    break
+                if len(videos) < expected - tolerance:
+                    print(f"  ✗ 仍不完整: 期望 {expected}，实得 {len(videos)}，中止（不写 CSV）")
+                    crawl_failed = True
+                    break
+
+            folder.videos = videos
+            all_videos.extend(videos)
+            print(f"  ✓ 完成: {len(videos)} 条")
+
+        if crawl_failed:
+            print("\n[ABORT] 有收藏夹爬取不完整，已中止；videos.csv 未改动，请稍后重跑")
+            return
+
+        # 列表接口会漏返部分视频（失效/限流），但 ids 接口能拿到完整avid集合。
+        # 这些视频在B站收藏夹里确实存在，不能因为列表漏返就从 CSV 里删掉。
+        listed_bvids = {v.bvid for v in all_videos}
+        restored = 0
+        for fid, ids in ids_by_folder.items():
+            if not ids:
+                continue
+            live_avids = {it["id"] for it in ids if "id" in it}
+            folder_title = next((f.title for f in tmp_folders if f.id == fid), "")
+            for rec in existing_by_folder.get(fid, []):
+                bvid = str(rec.get("bvid", "") or "")
+                if bvid in listed_bvids:
+                    continue
+                try:
+                    avid = int(rec.get("avid", 0))
+                except (ValueError, TypeError):
+                    continue
+                if avid in live_avids:
+                    all_videos.append(video_from_record(rec, fid, folder_title))
+                    listed_bvids.add(bvid)
+                    restored += 1
+        if restored:
+            print(f"[保底] 列表接口漏返、按 ids 恢复 {restored} 条")
+
+        if reused_folders:
+            print(f"\n[复用] {reused_folders} 个收藏夹未变化，直接复用 CSV 记录")
 
         if not all_videos:
             print("未爬取到任何数据")
@@ -140,17 +240,15 @@ async def main():
         print(f"\n列表爬取完成: 共 {len(all_videos)} 条 (有效 {valid_count} 条)")
 
         # === Step 3: 补充视频详情(tid/tags) ===
-        print(f"\n=== Step 3: 补充视频详情 (间隔 {DETAIL_DELAY}s/条) ===")
+        print(f"\n=== Step 3: 补充视频详情 ===")
 
-        # 断点续爬：加载已有记录
-        existing_records = load_existing_records(str(csv_path))
         existing_bvids = set(existing_records.keys())
 
         # 统计需要获取详情的视频
         need_detail = [v for v in all_videos if v.bvid and v.bvid not in existing_bvids]
         already_done = len(all_videos) - len(need_detail)
         print(f"  已有详情: {already_done} 条 | 需获取: {len(need_detail)} 条")
-        print(f"  预计耗时: {len(need_detail) * DETAIL_DELAY / 60:.1f} 分钟")
+        print(f"  预计耗时: {len(need_detail) * 2 / 2 / 60:.1f} 分钟（每条 2 次 GET，按 2/s 估算）")
 
         # 合并已有记录和新记录
         all_records = []
@@ -212,7 +310,37 @@ async def main():
                 save_records_to_csv(all_records, str(csv_path))
                 print(f"  [保存] 已保存 {len(all_records)} 条到 videos.csv")
 
-            await asyncio.sleep(DETAIL_DELAY)
+
+        # 列表接口会漏返少量视频（B站仍把它们算在 media_count/ids 里）。
+        # 按 ids 接口补齐这些视频的详情，否则 CSV 永远比 ids 少几条，
+        # 下次既触发不了"未变化复用"，也会让分类计划少视频。
+        missing_from_list = []
+        for fid, ids in ids_by_folder.items():
+            if not ids:
+                continue
+            listed_avids = {v.id for v in all_videos if v.source_folder_id == fid}
+            folder_title = next((f.title for f in tmp_folders if f.id == fid), "")
+            for item in ids:
+                avid = item.get("id")
+                bvid = str(item.get("bvid", "") or "")
+                if not avid or avid in listed_avids or not bvid:
+                    continue
+                base = BiliVideo(
+                    id=avid,
+                    bvid=bvid,
+                    source_folder_id=fid,
+                    source_folder_title=folder_title,
+                )
+                try:
+                    detail = await crawler.get_video_detail(bvid)
+                except Exception as e:
+                    print(f"  [WARN] 补捞 {bvid} 详情失败: {e}")
+                    detail = {}
+                missing_from_list.append(build_record(base, detail or {}))
+
+        if missing_from_list:
+            print(f"[补捞] 列表漏返、按 ids 接口补齐 {len(missing_from_list)} 条")
+            all_records.extend(missing_from_list)
 
         # === Step 4: 导出最终数据 ===
         print(f"\n=== Step 4: 导出数据 ===")
@@ -235,7 +363,6 @@ async def main():
 
         # 分析
         all_videos_final = []
-        from models import BiliUP
         from classifier import enrich_video_from_csv
         for r in all_records:
             v = BiliVideo(

@@ -17,6 +17,7 @@
 """
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Optional
@@ -176,6 +177,29 @@ class BiliOrganizer:
                     print(f"  ✗ 分卷桶创建失败: {volume_name}")
                     return media_id
             volume += 1
+
+    async def _find_existing_volumes(self, category: str, folder_map: dict) -> list[int]:
+        """查找该桶已存在的分卷收藏夹（X_2 / X_3 ...），并登记进 folder_map
+
+        必须查线上列表，不能只看 folder_map——它只装了主桶，分卷桶是上一轮
+        整理时建的，本地没有记录。漏掉这一步会在主桶满时新建一个同名分卷，
+        并把旧分卷里的视频整体再搬一次（2026-12-07 实际踩过）。
+        """
+        pattern = re.compile(rf"^{re.escape(category)}_(\d+)$")
+        found = []
+        try:
+            folders = await self.crawler.get_created_folders()
+        except Exception as e:
+            print(f"  [{category}] 获取收藏夹列表失败: {e}，分卷检测跳过")
+            return found
+        for f in folders:
+            if not pattern.match(f.title):
+                continue
+            # 同名分卷可能有多份（历史 bug 遗留），全部纳入，由调用方按 id 去重
+            folder_map.setdefault(f.title, f.id)
+            if f.id not in found:
+                found.append(f.id)
+        return found
 
     async def auto_create_volume_folder(
         self,
@@ -376,11 +400,66 @@ class BiliOrganizer:
             except Exception:
                 pass
 
+        # 主桶恒为第一目标；容量不足时按需启用/创建 "桶_2" 分卷桶。
+        # 注意: 不能像旧逻辑那样用 resolve_target_folder 一次性决定整桶目标——
+        # 主桶已≥上限时那样会把"已就位"的视频整体搬到分卷桶。
         tar_media_id = await self.resolve_target_folder(
-            category, folder_map, skip_capacity_check=is_resuming
+            category, folder_map, skip_capacity_check=True
         )
         if tar_media_id is None:
             return None
+
+        capacity_limit = self.config.FOLDER_CAPACITY_LIMIT
+        target_ids: dict[int, set[int]] = {tar_media_id: set()}
+
+        # 把该桶已存在的分卷收藏夹（X_2 / X_3 ...）也纳入目标集合。
+        # 不做这一步的话，主桶满时会误判"没有分卷"→新建一个同名分卷，
+        # 并把已经躺在旧分卷里的视频整体再搬一次（2026-12-07 实际踩过）。
+        existing_volume_ids = await self._find_existing_volumes(category, folder_map)
+        for mid in existing_volume_ids:
+            target_ids.setdefault(mid, set())
+
+        async def refresh_target(media_id: int, force: bool = False):
+            """加载目标收藏夹已有视频 id，避免重复操作"""
+            try:
+                items = await self.crawler.get_folder_video_ids(
+                    media_id, use_cache=not force
+                )
+            except Exception as e:
+                print(f"  [{category}] 获取目标收藏夹 {media_id} 视频列表失败: {e}，继续操作")
+                return
+            if items is None:
+                print(f"  [{category}] 获取目标收藏夹 {media_id} 视频列表失败，将不跳过已存在视频")
+                return
+            target_ids[media_id] = {it["id"] for it in items if "id" in it}
+            if target_ids[media_id]:
+                print(f"  [{category}] 目标收藏夹 {media_id} 已有 {len(target_ids[media_id])} 条视频，将跳过")
+
+        # 分卷桶的内容也必须加载：否则"已经躺在分卷里"的视频会被当成未处理，
+        # 再次 add 一遍（2026-12-07 复跑实际踩过：add=86/55 全是空转的 POST）
+        for mid in existing_volume_ids:
+            await refresh_target(mid)
+
+        async def pick_target() -> int:
+            """挑选仍有剩余容量的目标收藏夹；都已满则启用/创建下一个分卷桶"""
+            for mid in list(target_ids.keys()):
+                if len(target_ids[mid]) < capacity_limit:
+                    return mid
+            vol = 2
+            while True:
+                vol_name = f"{category}_{vol}"
+                mid = folder_map.get(vol_name)
+                if mid is None:
+                    mid = await self.auto_create_volume_folder(vol_name, category)
+                    if not mid:
+                        return list(target_ids.keys())[0]
+                    folder_map[vol_name] = mid
+                if mid not in target_ids:
+                    await refresh_target(mid, force=True)
+                if len(target_ids.get(mid, set())) < capacity_limit:
+                    print(f"  [{category}] [分卷] 目标已满，使用 {vol_name} (id={mid})")
+                    return mid
+                vol += 1
 
         valid_videos = [v for v in videos if v.is_valid]
 
@@ -421,22 +500,10 @@ class BiliOrganizer:
 
             # 预获取目标收藏夹已有视频 ID，跳过已存在的（避免重复操作浪费 API 调用）
             # SubTask 3.4: 恢复时强制刷新（use_cache=False），新任务用缓存
-            existing_ids: set[int] = set()
-            try:
-                if is_resuming and self.config.RESUME_VERIFY_TARGET:
-                    existing = await self.crawler.get_folder_video_ids(
-                        tar_media_id, use_cache=False
-                    )
-                else:
-                    existing = await self.crawler.get_folder_video_ids(tar_media_id)
-                if existing is None:
-                    print(f"  [{category}] 获取目标收藏夹视频列表失败，将不跳过已存在视频")
-                else:
-                    existing_ids = {item["id"] for item in existing if "id" in item}
-                    if existing_ids:
-                        print(f"  [{category}] 目标收藏夹已有 {len(existing_ids)} 条视频，将跳过")
-            except Exception as e:
-                print(f"  [{category}] 获取目标收藏夹视频列表失败: {e}，继续操作")
+            await refresh_target(
+                tar_media_id,
+                force=is_resuming and self.config.RESUME_VERIFY_TARGET,
+            )
 
             # SubTask 3.8: 源侧验证缓存（避免对同一源收藏夹反复查询）
             source_ids_cache: dict[int, set[int]] = {}
@@ -487,8 +554,9 @@ class BiliOrganizer:
                         total_moved += 1
                         continue
 
-                    # SubTask 3.5: 目标侧验证 - 视频已在目标收藏夹中
-                    if v.id in existing_ids:
+                    # SubTask 3.5: 目标侧验证 - 视频已在任一目标收藏夹中
+                    held_mids = [mid for mid, ids in target_ids.items() if v.id in ids]
+                    if held_mids:
                         if (mode in ("auto", "move")
                                 and self.config.RESUME_VERIFY_SOURCE
                                 and v.source_folder_id):
@@ -548,19 +616,19 @@ class BiliOrganizer:
                                 f"API 查询失败，跳过验证直接尝试操作: {v.title} ({v.bvid})"
                             )
                         elif not source_has:
-                            # 源确认无此视频，重新检查目标（existing_ids 可能过期）
+                            # 源确认无此视频，重新检查目标（目标侧 id 集合可能过期）
                             try:
                                 fresh_existing = await self.crawler.get_folder_video_ids(
                                     tar_media_id, use_cache=False
                                 )
                                 if fresh_existing is None:
-                                    fresh_ids = existing_ids
+                                    fresh_ids = target_ids.get(tar_media_id, set())
                                 else:
                                     fresh_ids = {
                                         item["id"] for item in fresh_existing if "id" in item
                                     }
                             except Exception:
-                                fresh_ids = existing_ids
+                                fresh_ids = target_ids.get(tar_media_id, set())
                             if v.id in fresh_ids:
                                 # 目标有此视频 → 已被处理
                                 try:
@@ -582,7 +650,7 @@ class BiliOrganizer:
                                     located_mid = bucket_ids.get(v.id)
                                 except Exception:
                                     located_mid = None
-                                if located_mid is not None and located_mid != tar_media_id:
+                                if located_mid is not None and located_mid not in target_ids:
                                     # 视频在其它桶中（旧运行已移动），非丢失，仅是桶位与当前计划不符
                                     try:
                                         await self.state_manager.mark_video_status(
@@ -618,6 +686,8 @@ class BiliOrganizer:
                         # source_has is True → 源有此视频，继续执行 move/add
 
                     # 执行操作（原有逻辑保留）
+                    # 逐个视频挑选目标夹：主桶满了自动溢出到分卷桶
+                    chosen_id = await pick_target()
                     resources = [f"{v.id}:{v.type}"]
                     success = False
                     op_label = ""
@@ -628,7 +698,7 @@ class BiliOrganizer:
                         if v.source_folder_id and not self._dead_source_folders.get(v.source_folder_id):
                             op_label = "move"
                             success = await self.crawler.move_resources(
-                                v.source_folder_id, tar_media_id, resources
+                                v.source_folder_id, chosen_id, resources
                             )
                             if success:
                                 move_ok += 1
@@ -646,7 +716,7 @@ class BiliOrganizer:
                                 continue
                             op_label = "add"
                             success = await self.crawler.add_resources(
-                                tar_media_id, resources
+                                chosen_id, resources
                             )
                             if success:
                                 add_ok += 1
@@ -663,7 +733,7 @@ class BiliOrganizer:
                             continue
                         op_label = "add"
                         success = await self.crawler.add_resources(
-                            tar_media_id, resources
+                            chosen_id, resources
                         )
                         if success:
                             add_ok += 1
@@ -673,17 +743,21 @@ class BiliOrganizer:
                     elif mode == "move":
                         op_label = "move"
                         success = await self.crawler.move_resources(
-                            v.source_folder_id, tar_media_id, resources
+                            v.source_folder_id, chosen_id, resources
                         )
                         if success:
                             move_ok += 1
                     else:  # copy
                         op_label = "copy"
                         success = await self.crawler.copy_resources(
-                            v.source_folder_id, tar_media_id, resources
+                            v.source_folder_id, chosen_id, resources
                         )
                         if success:
                             move_ok += 1
+
+                    # 成功后登记到目标桶计数，供后续容量判断（溢出到分卷桶）
+                    if success:
+                        target_ids.setdefault(chosen_id, set()).add(v.id)
 
                     # 稍后再看视频成功加入目标收藏夹后，需从稍后再看列表删除
                     # B站「稍后再看」是独立列表，add/move 不会自动从稍后再看移除
@@ -834,7 +908,7 @@ class BiliOrganizer:
     ) -> dict:
         """完整的整理流程
 
-        1. 创建分类收藏夹（13个固定桶，已有则复用）
+        1. 创建分类收藏夹（bucket_config.BUCKETS 定义的固定桶，已有则复用）
         2. 对每个桶内视频执行三区块排序
         3. 添加/移动/复制视频（含容量检查与动态分卷）
         4. 返回整理报告
@@ -932,6 +1006,12 @@ class BiliOrganizer:
         plan = await self.organize_by_category(
             classified_videos, folder_map, mode=mode, dry_run=dry_run
         )
+
+        # 批量落盘模式下，收尾时把最后一批状态写出去
+        try:
+            await self.state_manager.flush_state()
+        except Exception as e:
+            print(f"  [WARN] 状态落盘失败: {e}")
 
         return plan
 
@@ -1032,6 +1112,11 @@ class BiliOrganizer:
         print(f"\n[恢复] 完成: 恢复了 {len(resumed_categories)} 个分类，处理 {total_processed} 条视频")
         if reorder_candidates:
             print(f"[恢复] 以下分类的收藏夹顺序可能被破坏，建议检查: {reorder_candidates}")
+
+        try:
+            await self.state_manager.flush_state()
+        except Exception as e:
+            print(f"  [WARN] 状态落盘失败: {e}")
 
         return {
             "resumed_categories": resumed_categories,

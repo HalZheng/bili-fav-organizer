@@ -78,11 +78,20 @@ class MoveStateManager:
     所有公开方法均为 async（涉及文件 IO 与锁）。
     """
 
+    # 批量落盘参数：逐条视频的状态更新不再每次写盘（单次状态文件约 2.7MB，
+    # 6800 条视频意味着近 18GB 无谓写入），改为每 N 条或 T 秒落一次。
+    # 崩溃时最多丢 N 条记录；恢复时这些视频会重新做"目标/源侧验证"，
+    # 结果等价（都是幂等的 skip），因此不影响断点续跑的正确性。
+    SAVE_BATCH_SIZE = 50
+    SAVE_BATCH_SECONDS = 5.0
+
     def __init__(self, config: BiliConfig):
         self.config = config
         self.state: Optional[MoveState] = None
         self.state_path = Path(config.OUTPUT_DIR) / config.MOVE_STATE_FILE
         self._lock = asyncio.Lock()  # 保护并发写入
+        self._dirty = 0  # 自上次落盘以来未持久化的状态变更数
+        self._last_flush = time.monotonic()
 
     # ===== 内部转换工具 =====
 
@@ -172,6 +181,24 @@ class MoveStateManager:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
             os.replace(tmp_path, self.state_path)  # 原子操作
+            self._dirty = 0
+            self._last_flush = time.monotonic()
+
+    async def _mark_dirty(self, force: bool = False) -> None:
+        """记录一次状态变更；达到批量阈值或超时才真正落盘。"""
+        self._dirty += 1
+        now = time.monotonic()
+        if (
+            force
+            or self._dirty >= self.SAVE_BATCH_SIZE
+            or (now - self._last_flush) >= self.SAVE_BATCH_SECONDS
+        ):
+            await self.save_state()
+
+    async def flush_state(self) -> None:
+        """强制把未落盘的变更写出去（任务结束时调用）。"""
+        if self._dirty:
+            await self.save_state()
 
     async def create_new_state(
         self,
@@ -355,10 +382,10 @@ class MoveStateManager:
         op: str,
         error: str = "",
     ) -> None:
-        """更新单条视频状态并原子写入。
+        """更新单条视频状态（批量落盘）。
 
         在 self.state.categories[category].blocks[block].videos 中找到 avid 匹配的视频记录，
-        更新 status/op/ts/error，然后 save_state()。
+        更新 status/op/ts/error，然后按批量阈值落盘。
         """
         if self.state is None:
             return
@@ -375,7 +402,7 @@ class MoveStateManager:
                 v.ts = time.time()
                 v.error = error
                 break
-        await self.save_state()
+        await self._mark_dirty()
 
     async def update_block_status(self, category: str, block: str, status: str) -> None:
         """更新区块状态。
@@ -533,7 +560,10 @@ class MoveStateManager:
         op: str = "",
         error: str = "",
     ) -> None:
-        """直接设置视频状态（不通过操作结果），用于源/目标侧验证后的批量标记。save_state()。"""
+        """直接设置视频状态（不通过操作结果），用于源/目标侧验证后的批量标记。
+
+        按批量阈值落盘，不再逐条全量重写状态文件。
+        """
         if self.state is None:
             return
         cat = self.state.categories.get(category)
@@ -549,4 +579,4 @@ class MoveStateManager:
                 v.ts = time.time()
                 v.error = error
                 break
-        await self.save_state()
+        await self._mark_dirty()

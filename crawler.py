@@ -76,9 +76,16 @@ class BiliCrawler:
         self._sub_key: Optional[str] = None
         self._wbi_key_time: float = 0  # 上次获取密钥的时间
         # 异步速率限制器
+        # 读写分开：GET 走 read_limiter（默认 2/s），POST 走 rate_limiter（1/s）
+        # 且所有写操作额外由 _post_min_interval=2s 兜底，不会因为读提速而变快。
         self.rate_limiter = AsyncRateLimiter(
             config.MAX_CONCURRENT_REQUESTS,
             config.MAX_REQUESTS_PER_SECOND,
+            config.RATE_LIMIT_COOLDOWN,
+        )
+        self.read_limiter = AsyncRateLimiter(
+            config.MAX_CONCURRENT_REQUESTS,
+            getattr(config, "GET_MAX_REQUESTS_PER_SECOND", config.MAX_REQUESTS_PER_SECOND),
             config.RATE_LIMIT_COOLDOWN,
         )
         # POST 写操作的最小间隔（秒），避免 412
@@ -177,12 +184,12 @@ class BiliCrawler:
         for attempt in range(self.config.MAX_RETRIES):
             try:
                 # 通过速率限制器获取请求槽位（令牌桶 + 并发控制）
-                async with self.rate_limiter:
+                async with self.read_limiter:
                     resp = await client.get(url, params=params)
 
                     # 412风控：报告给速率限制器并退避
                     if resp.status_code == 412:
-                        await self.rate_limiter.report_412()
+                        await self.read_limiter.report_412()
                         wait = self.config.RETRY_BACKOFF * (2 ** attempt)
                         print(f"  [412] 风控限流，等待 {wait:.0f}s 后重试 ({attempt + 1}/{self.config.MAX_RETRIES})...")
                         await asyncio.sleep(wait)
@@ -200,7 +207,7 @@ class BiliCrawler:
                     data = resp.json()
 
                     if data.get("code") == 0:
-                        self.rate_limiter.report_success()
+                        self.read_limiter.report_success()
                         return data
                     elif data.get("code") == -352:
                         # -352 表示需要WBI签名但签名缺失/错误
@@ -230,7 +237,7 @@ class BiliCrawler:
 
             except httpx.HTTPStatusError as e:
                 if e.response.status_code == 412:
-                    self.rate_limiter.report_412()
+                    self.read_limiter.report_412()
                     wait = self.config.RETRY_BACKOFF * (2 ** attempt)
                     print(f"  [412] 风控限流，等待 {wait:.0f}s 后重试 ({attempt + 1}/{self.config.MAX_RETRIES})...")
                     await asyncio.sleep(wait)
@@ -384,14 +391,14 @@ class BiliCrawler:
         if not bvid:
             return 0
         try:
-            async with self.rate_limiter:
+            async with self.read_limiter:
                 client = await self._get_client()
                 resp = await client.get(
                     "/x/web-interface/view",
                     params={"bvid": bvid},
                 )
             if resp.status_code == 412:
-                await self.rate_limiter.report_412()
+                await self.read_limiter.report_412()
                 return 0
             data = resp.json()
             if data.get("code") == 0:
@@ -573,12 +580,32 @@ class BiliCrawler:
                 "platform": "web",
                 "type": 0,
             }
-            data = await self._request("/x/v3/fav/resource/list", params)
-            page_data = data.get("data", {})
+            # 单页失败必须重试，不能当成空页——否则会静默返回残缺列表，
+            # 下游会把"没爬到的视频"当成不存在（2026-12-07 实测丢了 143 条）。
+            # 注意：B站限流时可能返回 code=0 + medias=[]（不报错），
+            # 所以"非末页却拿到 0 条"同样视为失败。
+            page_data = None
+            for attempt in range(3):
+                data = await self._request("/x/v3/fav/resource/list", params)
+                page_data = data.get("data")
+                if page_data is not None:
+                    page_videos = self._parse_video_page(page_data, media_id, folder_title)
+                    if page_videos or pn == total_pages:
+                        break
+                    print(f"  [WARN] 收藏夹 {media_id} 第 {pn}/{total_pages} 页返回 0 条（疑似限流）")
+                else:
+                    print(f"  [WARN] 收藏夹 {media_id} 第 {pn}/{total_pages} 页获取失败")
+                wait = 5.0 * (attempt + 1)
+                print(f"  等待 {wait:.0f}s 后重试 ({attempt + 1}/3)")
+                await asyncio.sleep(wait)
+                page_data = None
             if page_data is None:
-                page_videos = []
-            else:
-                page_videos = self._parse_video_page(page_data, media_id, folder_title)
+                raise RuntimeError(
+                    f"收藏夹 {media_id} 第 {pn}/{total_pages} 页获取失败（已重试 3 次），"
+                    f"中止以免写入残缺数据"
+                )
+
+            page_videos = self._parse_video_page(page_data, media_id, folder_title)
             if progress_callback:
                 await progress_callback(len(page_videos), 0, folder_title)
             videos.extend(page_videos)

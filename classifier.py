@@ -1,6 +1,7 @@
-"""B站收藏夹整理工具 - 三层漏斗分类引擎
+"""B站收藏夹整理工具 - 漏斗分类引擎
 
-三层漏斗分流架构:
+漏斗分流架构:
+Layer 0: 优先桶直投（窄主题桶，如 GTA；先于其余所有规则）
 Layer 1: UP主白名单分流（零误判直投）
 Layer 2: B站结构化字段与标签交叉匹配（高效率层）
 Layer 3: 批量LLM语义推断（智能兜底层）
@@ -13,12 +14,17 @@ Layer 3: 批量LLM语义推断（智能兜底层）
   - AMBIGUOUS_WORDS: 歧义词消歧规则（复杂硬编码，全部交给 LLM）
   - 弱分区回退 (WEAK_TID_BUCKET_MAP): 准确率仅约 50%，全部交给 LLM
   - tag 歧义消歧逻辑：只保留强特征词精确匹配，不再做上下文消歧
+
+  Layer 0 的由来 (2026-12-07):
+  窄主题桶（如 tmp_GTA）必须排在白名单之前——否则游戏实况UP主的 GTA 视频
+  会先被白名单截走，永远轮不到 GTA 判定。规则声明在 bucket_config.PRIORITY_BUCKETS。
 """
 
 import json
 import os
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +43,108 @@ def _safe_int_field(val, default=0):
         return int(float(s))
     except (ValueError, TypeError):
         return default
+
+
+@lru_cache(maxsize=512)
+def _ascii_keyword_pattern(keyword: str):
+    """纯 ASCII 关键词的匹配正则：加词首边界，避免 "GTA" 命中 "AGTA"。
+
+    右边界不加，所以 "GTA" 仍能命中 "GTA5" / "GTAOL" / "GTASA"。
+    """
+    return re.compile(r"(?<![a-z0-9])" + re.escape(keyword))
+
+
+def _keyword_hit(text: str, keyword: str) -> bool:
+    """关键词命中判断（不区分大小写）
+
+    - 纯 ASCII 关键词: 词首边界 + 子串（"GTA" 命中 "GTA6"，不命中 "AGTA"）
+    - 含中文等非 ASCII 关键词: 直接子串匹配
+    """
+    if not text or not keyword:
+        return False
+    kw = keyword.strip().lower()
+    if not kw:
+        return False
+    text_lower = text.lower()
+    if kw.isascii():
+        return bool(_ascii_keyword_pattern(kw).search(text_lower))
+    return kw in text_lower
+
+
+class PriorityBucketClassifier:
+    """Layer 0: 优先桶直投（窄主题桶，先于三层漏斗）
+
+    规则由 bucket_config.PRIORITY_BUCKETS 声明，新增同类桶不需要改代码。
+    匹配维度: UP主 mid / 分区 tid / 标题关键词 / 标签关键词，任一命中即归入该桶。
+    """
+
+    def __init__(self, rules: list = None):
+        self.rules = []
+        for rule in (rules or []):
+            name = (rule or {}).get("name")
+            if not name:
+                continue
+            self.rules.append({
+                "name": name,
+                "ups": {str(m).strip() for m in rule.get("ups", []) if str(m).strip()},
+                "tids": {
+                    int(t) for t in rule.get("tids", [])
+                    if str(t).strip().lstrip("-").isdigit()
+                },
+                "title_keywords": [k for k in rule.get("title_keywords", []) if k],
+                "tag_keywords": [k for k in rule.get("tag_keywords", []) if k],
+            })
+
+    def classify(self, video: BiliVideo) -> Optional[str]:
+        """对单个视频做优先桶匹配，返回桶名称或 None"""
+        if not video.is_valid or not self.rules:
+            return None
+
+        title = video.title or ""
+        tags = [
+            t.strip() for t in (getattr(video, "_tags", "") or "").split(",")
+            if t.strip()
+        ]
+        up_mid = str(video.upper.mid) if video.upper else ""
+        up_name = video.upper.name if video.upper else ""
+        tids = {
+            getattr(video, "_tid", 0),
+            getattr(video, "_tid_v2", 0),
+            getattr(video, "_parent_tid", 0),
+        } - {0}
+
+        for rule in self.rules:
+            if rule["ups"] and (up_mid in rule["ups"] or (up_name and up_name in rule["ups"])):
+                return rule["name"]
+            if rule["tids"] and (tids & rule["tids"]):
+                return rule["name"]
+            if rule["title_keywords"] and any(
+                _keyword_hit(title, kw) for kw in rule["title_keywords"]
+            ):
+                return rule["name"]
+            if rule["tag_keywords"] and tags and any(
+                _keyword_hit(tag, kw) for tag in tags for kw in rule["tag_keywords"]
+            ):
+                return rule["name"]
+        return None
+
+    def classify_all(self, videos: list[BiliVideo]) -> tuple[dict[str, list[BiliVideo]], list[BiliVideo]]:
+        """批量分类
+        Returns:
+            (classified, unclassified)
+        """
+        classified = {}
+        unclassified = []
+        for video in videos:
+            if not video.is_valid:
+                continue
+            bucket = self.classify(video)
+            if bucket:
+                video.category = bucket
+                classified.setdefault(bucket, []).append(video)
+            else:
+                unclassified.append(video)
+        return classified, unclassified
 
 
 def enrich_video_from_csv(video: BiliVideo, row: dict):
@@ -406,10 +514,11 @@ class LLMClassifier:
         bucket_names = self.bucket_names
 
         # 命中 checkpoint 的直接采用，剩余的走 LLM
+        # 注意: 缓存的"待分类"不信任（视为未分类），否则一旦被降级就永久卡死、兜底永不重判
         pending = []
         for v in videos:
             cached = checkpoint.get(v.bvid)
-            if cached and cached in bucket_names:
+            if cached and cached in bucket_names and cached != self.default_bucket:
                 result[v.bvid] = cached
                 v.category = cached
             else:
@@ -462,7 +571,9 @@ class LLMClassifier:
                                 bucket = self.default_bucket
                                 confidence = "low"
 
-                            if confidence in ("medium", "low"):
+                            # 仅 low 才降级为待分类；medium 视为可用结果保留
+                            # (2026-09-29 调整: 原规则把 medium 也丢进待分类，实测误杀约 1/3 可分类视频)
+                            if confidence == "low":
                                 bucket = self.default_bucket
 
                             result[bvid] = bucket
@@ -528,8 +639,9 @@ class LLMClassifier:
 
 
 class FunnelClassifier:
-    """三层漏斗分流分类器
+    """漏斗分流分类器
 
+    Layer 0: 优先桶（窄主题桶直投，先于其余所有规则）
     Layer 1: UP主白名单（零误判直投）
     Layer 2: 分区直投 + 标题关键词 + 标签特征向量匹配（仅强特征词）
     Layer 3: 批量LLM语义推断
@@ -537,6 +649,9 @@ class FunnelClassifier:
 
     def __init__(self, config: BiliConfig):
         self.config = config
+        self.layer0 = PriorityBucketClassifier(
+            getattr(config, 'PRIORITY_BUCKETS', [])
+        )
         self.layer1 = Layer1WhitelistClassifier(
             config.UP_WHITELIST,
             config.MIXED_TYPE_UPS
@@ -553,12 +668,19 @@ class FunnelClassifier:
         self.default_bucket = config.DEFAULT_BUCKET
 
     def classify_all(self, videos: list[BiliVideo]) -> dict[str, list[BiliVideo]]:
-        """三层漏斗分流，返回 {桶名称: [视频列表]}"""
+        """漏斗分流，返回 {桶名称: [视频列表]}"""
         valid_videos = [v for v in videos if v.is_valid]
-        print(f"\n[分流] 开始三层漏斗分流，共 {len(valid_videos)} 条有效视频")
+        print(f"\n[分流] 开始漏斗分流，共 {len(valid_videos)} 条有效视频")
+
+        # Layer 0: 优先桶（窄主题桶，必须先于白名单/分区判定）
+        l0_classified, l0_rest = self.layer0.classify_all(valid_videos)
+        l0_count = sum(len(v) for v in l0_classified.values())
+        print(f"  [Layer 0] 优先桶直投: {l0_count} 条")
+        for bucket, vids in l0_classified.items():
+            print(f"    → {bucket}: {len(vids)} 条")
 
         # Layer 1: UP主白名单
-        l1_classified, l1_unclassified = self.layer1.classify_all(valid_videos)
+        l1_classified, l1_unclassified = self.layer1.classify_all(l0_rest)
         l1_count = sum(len(v) for v in l1_classified.values())
         print(f"  [Layer 1] UP主白名单拦截: {l1_count} 条")
         for bucket, vids in l1_classified.items():
@@ -595,9 +717,9 @@ class FunnelClassifier:
                         l3_classified[self.default_bucket] = []
                     l3_classified[self.default_bucket].append(video)
 
-        # 合并三层结果
+        # 合并各层结果
         final_result = {}
-        for classified in [l1_classified, l2_classified, l3_classified]:
+        for classified in [l0_classified, l1_classified, l2_classified, l3_classified]:
             for bucket, vids in classified.items():
                 if bucket not in final_result:
                     final_result[bucket] = []
@@ -641,6 +763,9 @@ class RuleClassifier:
 
     def classify(self, video: BiliVideo) -> str:
         """对单个视频进行分类"""
+        result = self._funnel.layer0.classify(video)
+        if result:
+            return result
         result = self._funnel.layer1.classify(video)
         if result:
             return result

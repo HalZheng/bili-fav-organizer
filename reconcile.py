@@ -6,7 +6,7 @@
   3. 丢失：视频不在任何桶（如 add 因 11203 容量满失败）→ add 到目标桶
   4. 稍后再看残留：视频已在目标桶但仍在稍后再看列表 → 从稍后再看删除
 
-只处理 13 个目标桶（含分卷 _2/_3...），不触碰用户其他收藏夹。
+只处理 bucket_config.BUCKETS 定义的固定桶（含分卷 _2/_3...），不触碰用户其他收藏夹。
 
 两阶段执行：先纠错位/去重（腾出容量），再补齐缺失，避免 B站 1000 上限冲突。
 
@@ -64,17 +64,39 @@ def load_plan():
     return plan
 
 
-async def build_folder_families(crawler: BiliCrawler):
-    """构建 {bucket_name: [media_id...]}（主桶 + 分卷）与 {media_id: bucket_name}"""
+async def build_folder_families(crawler: BiliCrawler, extra_buckets=None):
+    """构建 {bucket_name: [media_id...]}（主桶 + 分卷）与 {media_id: bucket_name}
+
+    extra_buckets: 分类计划里出现的额外桶名（如自动分卷桶 tmp_生活娱乐_2）。
+    这些桶作为独立桶参与对账，不会被同名的基桶吞并。
+    """
+    names = list(BUCKET_NAMES)
+    for n in (extra_buckets or []):
+        if n not in names:
+            names.append(n)
+
     folders = await crawler.get_created_folders()
-    family = {name: [] for name in BUCKET_NAMES}
+    family = {name: [] for name in names}
     folder_to_bucket = {}
+
+    # 先按标题精确匹配（分卷桶名本身也是精确名时优先认领）
+    unmatched = []
     for f in folders:
-        for name in BUCKET_NAMES:
-            if f.title == name or f.title.startswith(name + "_"):
+        if f.title in family:
+            family[f.title].append(f.id)
+            folder_to_bucket[f.id] = f.title
+        else:
+            unmatched.append(f)
+
+    # 其余未匹配的分卷桶（X_2 / X_3 ...）归入基桶，优先匹配最长的基桶名
+    for name in sorted(BUCKET_NAMES, key=len, reverse=True):
+        for f in unmatched:
+            if f.id in folder_to_bucket:
+                continue
+            if f.title.startswith(name + "_"):
                 family[name].append(f.id)
                 folder_to_bucket[f.id] = name
-                break
+
     return family, folder_to_bucket
 
 
@@ -114,12 +136,14 @@ async def main():
     print(f"[计划] {len(plan)} 条有效视频")
 
     # 2. 桶族与线上成员
-    family, folder_to_bucket = await build_folder_families(crawler)
+    family, folder_to_bucket = await build_folder_families(
+        crawler, {info["bucket"] for info in plan.values()}
+    )
     missing_buckets = [n for n, ids in family.items() if not ids]
     if missing_buckets:
         print(f"[ERROR] 缺少目标桶: {missing_buckets}")
         return
-    print(f"[桶族] {sum(len(v) for v in family.values())} 个收藏夹覆盖 13 个桶")
+    print(f"[桶族] {sum(len(v) for v in family.values())} 个收藏夹覆盖 {len(family)} 个桶")
 
     membership = {}  # avid -> set(media_id)
     for name, media_ids in family.items():

@@ -23,6 +23,7 @@ htmlcov/
 # ─── TRAE / 工具临时文件 ───
 .trae/
 .workbuddy/
+.workbuddy-ai/
 
 # ─── 输出数据（含视频数据、状态文件、备份，体积大且含个人信息）───
 output/

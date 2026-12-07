@@ -25,7 +25,10 @@ class BiliConfig:
 
     # 并发配置（2026-07-21 降并发以避免 412 限流）
     MAX_CONCURRENT_REQUESTS: int = 1  # 最大并发请求数（降为1避免412）
-    MAX_REQUESTS_PER_SECOND: int = 1  # 每秒最大请求数（令牌桶填充速率）
+    MAX_REQUESTS_PER_SECOND: int = 1  # 写请求（POST）每秒最大请求数
+    # 读请求（GET）独立限速。实测 2/s 会触发 412（2026-12-07 验证：
+    # 连续 GET 提到 2/s 后立刻进入 60→120→240→300s 退避），因此保持 1/s。
+    GET_MAX_REQUESTS_PER_SECOND: int = 1
     CONCURRENT_FOLDERS: int = 1  # 收藏夹级最大并发数（降为1避免412）
     CONCURRENT_SORT_WORKERS: int = 4  # 排序线程池大小
     RATE_LIMIT_COOLDOWN: float = 60.0  # 412 退避冷却秒数（基础冷却翻倍）
@@ -56,6 +59,8 @@ class BiliConfig:
     LLM_CATEGORIES: list = field(default_factory=list)  # 预定义分类列表
 
     # 三层分流配置
+    # Layer 0: 优先桶规则（窄主题桶，先于三层漏斗直投）
+    PRIORITY_BUCKETS: list = field(default_factory=list)
     # Layer 1: UP主白名单 (mid → 桶名称)
     UP_WHITELIST: dict = field(default_factory=dict)
     # Layer 1: 混合型UP主黑名单 (禁止加入白名单的mid集合)
@@ -82,7 +87,7 @@ class BiliConfig:
     FOLDER_CAPACITY_LIMIT: int = 950
     # 归档月数阈值 (超过此月数的视频归入Bottom区块)
     ARCHIVE_MONTHS: int = 6
-    # 13个固定桶名称列表
+    # 固定桶名称列表
     BUCKET_NAMES: list = field(default_factory=list)
     # 默认兜底桶名称
     DEFAULT_BUCKET: str = "tmp_待分类"
@@ -98,8 +103,10 @@ class BiliConfig:
                 from bucket_config import (
                     UP_WHITELIST, MIXED_TYPE_UPS, TID_BUCKET_MAP,
                     TAG_KEYWORD_DICT, TITLE_KEYWORD_DICT, TIMELY_KEYWORDS, SERIES_PATTERNS,
-                    BUCKET_NAMES, DEFAULT_BUCKET, WEAK_TID_BUCKET_MAP,
+                    BUCKET_NAMES, DEFAULT_BUCKET, WEAK_TID_BUCKET_MAP, PRIORITY_BUCKETS,
                 )
+                if not self.PRIORITY_BUCKETS:
+                    self.PRIORITY_BUCKETS = PRIORITY_BUCKETS
                 if not self.UP_WHITELIST:
                     self.UP_WHITELIST = UP_WHITELIST
                 if not self.MIXED_TYPE_UPS:
